@@ -1814,6 +1814,29 @@ impl Db {
         self.inner.flush(options, true).await.map_err(Into::into)
     }
 
+    /// Starts to flush the memtable to L0 and returns a handle to the flush. It includes
+    /// writes that finish before the call starts, and its uploads begin at once. Call
+    /// [`FlushHandle::wait`] to wait until those writes are durable. Later writes don't
+    /// delay the handle, but can become durable with it.
+    pub async fn begin_flush(&self) -> Result<FlushHandle, crate::Error> {
+        self.inner.db_stats.flush_requests.increment(1);
+        self.inner.check_closed()?;
+        // The manifest waits for the WAL of its memtables, so that needs no wait here.
+        let (_, _, memtable) = self.inner.begin_batch_writer_flush(true).await?;
+        Ok(FlushHandle {
+            inner: Arc::clone(&self.inner),
+            memtable,
+        })
+    }
+
+    /// The estimated size, once in an SST, of the writes that no flush has started on.
+    pub fn active_memtable_bytes(&self) -> usize {
+        let active = self.inner.state.read().memtable().table().metadata();
+        self.inner
+            .table_store
+            .estimate_encoded_size_compacted(active.entry_num, active.entries_size_in_bytes)
+    }
+
     /// Refresh the manifest immediately and wait for it to complete.
     ///
     /// The database normally refreshes its manifest on a background timer
@@ -2067,6 +2090,38 @@ impl DbCacheManagerOps for Db {
     async fn flush_cache_to_disk(&self) -> Result<(), crate::Error> {
         self.inner.check_closed()?;
         db_cache_manager::flush_cache_to_disk_impl(&self.inner.table_store).await
+    }
+}
+
+/// A handle to a flush that [`Db::begin_flush`] started. If you drop the handle, the
+/// flush goes on.
+#[must_use = "the writes are not durable before `wait` returns"]
+pub struct FlushHandle {
+    inner: Arc<DbInner>,
+    /// The last memtable that the flush includes. Later flushes can't delay it.
+    memtable: Option<WatchableOnceCellReader<Result<(), SlateDBError>>>,
+}
+
+impl FlushHandle {
+    /// Waits until the writes that the flush includes are durable.
+    pub async fn wait(self) -> Result<(), crate::Error> {
+        let Some(mut memtable) = self.memtable else {
+            return Ok(());
+        };
+        let mut closed = self.inner.status_manager.result_reader();
+        let failed = async {
+            match closed.await_value().await {
+                Err(error) => error,
+                // A clean close can still flush, and then settles every memtable.
+                Ok(()) => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            durable = memtable.await_value_or_drop() => durable.unwrap_or(Err(SlateDBError::Closed)),
+            error = failed => Err(error),
+        }
+        .map_err(Into::into)
     }
 }
 
@@ -7889,6 +7944,239 @@ mod tests {
         assert_eq!(v.as_ref(), b"v1");
 
         db.close().await.expect("failed to close db");
+    }
+
+    #[tokio::test]
+    async fn begin_flush_does_not_wait_for_later_memtables() {
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
+        settings.flush_interval = None; // the WAL of the later memtable stays buffered
+        let db = Db::builder("/begin_flush", Arc::new(InMemory::new()))
+            .with_settings(settings)
+            .with_metrics_recorder(recorder.clone())
+            .build()
+            .await
+            .unwrap();
+        let first = db.put(b"a", b"1").await.unwrap().seqnum();
+        let flush = db.begin_flush().await.unwrap();
+        assert_eq!(db.active_memtable_bytes(), 0);
+        db.put(b"b", b"2").await.unwrap();
+        assert!(db.active_memtable_bytes() > 0);
+        {
+            let mut guard = db.inner.state.write();
+            db.inner
+                .freeze_current_memtable_with_state_guard(&mut guard, 0);
+        }
+        tokio::time::timeout(Duration::from_secs(10), flush.wait())
+            .await
+            .expect("waits for a later memtable")
+            .unwrap();
+        {
+            let guard = db.inner.state.read();
+            assert_eq!(guard.state().core().last_l0_seq, first);
+            assert_eq!(guard.state().imm_memtable.len(), 1);
+        }
+        assert_eq!(
+            lookup_metric_with_labels(
+                &recorder,
+                crate::db_stats::REQUEST_COUNT,
+                &[("op", "flush")]
+            ),
+            Some(1)
+        );
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn begin_flush_handles_are_independent() {
+        let db = Db::builder("/begin_flush", Arc::new(InMemory::new()))
+            .with_settings(test_db_options(0, 64 * 1024 * 1024, None))
+            .build()
+            .await
+            .unwrap();
+        let last_l0_seq = || db.inner.state.read().state().core().last_l0_seq;
+        db.put(b"a", b"1").await.unwrap();
+        let first = db.begin_flush().await.unwrap();
+        let seq = db.put(b"b", b"2").await.unwrap().seqnum();
+        let second = db.begin_flush().await.unwrap();
+        second.wait().await.unwrap();
+        assert_eq!(last_l0_seq(), seq);
+        first.wait().await.unwrap();
+        // There is nothing new to flush.
+        db.begin_flush().await.unwrap().wait().await.unwrap();
+
+        // A dropped handle does not stop its flush.
+        let seq = db.put(b"c", b"3").await.unwrap().seqnum();
+        drop(db.begin_flush().await.unwrap());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while last_l0_seq() < seq {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the flush stopped");
+        db.close().await.unwrap();
+        assert!(db.begin_flush().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_durable_flush_does_not_wait_for_a_later_manifest() {
+        let store = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
+        settings.manifest_poll_interval = Duration::from_secs(3600);
+        let db = Db::builder("/begin_flush", store.clone())
+            .with_settings(settings)
+            .build()
+            .await
+            .unwrap();
+        db.put(b"a", b"1").await.unwrap();
+        let first = db.begin_flush().await.unwrap();
+        let empty = db.begin_flush().await.unwrap();
+        // This flush makes the same memtable durable.
+        db.flush().await.unwrap();
+
+        // Let the WAL and the L0 SST of the second flush through, but not its manifest.
+        let gate = &store.put_opts_gate;
+        let before = gate.arrivals();
+        gate.close();
+        gate.admit(2);
+        db.put(b"b", b"2").await.unwrap();
+        let second = tokio::spawn(db.begin_flush().await.unwrap().wait());
+        tokio::time::timeout(Duration::from_secs(10), gate.wait_for_arrivals(before + 3))
+            .await
+            .expect("the second flush did not reach its manifest");
+
+        for durable in [first, empty] {
+            tokio::time::timeout(Duration::from_secs(10), durable.wait())
+                .await
+                .expect("waits for a later manifest")
+                .unwrap();
+        }
+        assert!(!second.is_finished());
+        gate.release();
+        second.await.unwrap().unwrap();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn begin_flush_reports_a_failed_manifest_and_a_close() {
+        for flushes in [true, false] {
+            let store = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+            let db = Db::builder("/begin_flush", store.clone())
+                .with_settings(test_db_options(0, 64 * 1024 * 1024, None))
+                .build()
+                .await
+                .unwrap();
+            let gate = &store.put_opts_gate;
+            let before = gate.arrivals();
+            gate.close();
+            db.put(b"a", b"1").await.unwrap();
+            let flush = tokio::spawn(db.begin_flush().await.unwrap().wait());
+            gate.wait_for_arrivals(before + 1).await;
+            let flush_type = flushes.then_some(FlushType::MemTable);
+            let close = db.close_with_options(CloseOptions { flush_type });
+            let (closed, ()) = tokio::join!(close, async {
+                tokio::task::yield_now().await;
+                gate.release();
+            });
+            closed.unwrap();
+            let flush = tokio::time::timeout(Duration::from_secs(10), flush)
+                .await
+                .expect("a closed database leaves the flush waiting")
+                .unwrap();
+            assert!(flush.is_ok() || !flushes, "{flush:?}");
+        }
+
+        // Fail the WAL, or the manifest after it.
+        for admitted in [0, 2] {
+            let store = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+            let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
+            settings.flush_interval = None;
+            let db = Db::builder("/begin_flush", store.clone())
+                .with_settings(settings)
+                .build()
+                .await
+                .unwrap();
+            let gate = &store.put_opts_gate;
+            let before = gate.arrivals();
+            gate.close();
+            gate.admit(admitted);
+            db.put(b"a", b"1").await.unwrap();
+            let flush = tokio::spawn(db.begin_flush().await.unwrap().wait());
+            gate.wait_for_arrivals(before + admitted + 1).await;
+            gate.set_error(|| object_store::Error::NotSupported {
+                source: "no manifest".into(),
+            });
+            gate.release();
+            tokio::time::timeout(Duration::from_secs(10), flush)
+                .await
+                .expect("a failed upload leaves the flush waiting")
+                .unwrap()
+                .expect_err("the manifest was not written");
+        }
+    }
+
+    #[tokio::test]
+    async fn begin_flush_during_a_close_does_not_wait_forever() {
+        let db = Db::builder("/begin_flush", Arc::new(InMemory::new()))
+            .with_settings(test_db_options(0, 64 * 1024 * 1024, None))
+            .build()
+            .await
+            .unwrap();
+        db.put(b"a", b"1").await.unwrap();
+        db.close_with_options(CloseOptions { flush_type: None })
+            .await
+            .unwrap();
+        // The writer stops last, and can still get a request.
+        let memtable = {
+            let mut guard = db.inner.state.write();
+            db.inner
+                .freeze_current_memtable_with_state_guard(&mut guard, 0);
+            guard.last_frozen()
+        };
+        assert!(memtable.is_some());
+        let flush = FlushHandle {
+            inner: Arc::clone(&db.inner),
+            memtable,
+        };
+        tokio::time::timeout(Duration::from_secs(10), flush.wait())
+            .await
+            .expect("a closed database leaves the flush waiting")
+            .expect_err("the memtable was not flushed");
+    }
+
+    #[tokio::test]
+    async fn a_durable_flush_does_not_wait_for_a_later_wal() {
+        let wal = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
+        settings.flush_interval = None;
+        let db = Db::builder("/begin_flush", Arc::new(InMemory::new()))
+            .with_settings(settings)
+            .with_wal_object_store(wal.clone())
+            .build()
+            .await
+            .unwrap();
+        let gate = &wal.put_opts_gate;
+        let before = gate.arrivals();
+        gate.close();
+        db.put(b"a", b"1").await.unwrap();
+        let first = db.begin_flush().await.unwrap();
+        let empty = db.begin_flush().await.unwrap();
+        db.put(b"b", b"2").await.unwrap();
+        let later = tokio::spawn(db.begin_flush().await.unwrap().wait());
+
+        gate.admit(1);
+        gate.wait_for_arrivals(before + 2).await;
+        for durable in [first, empty] {
+            tokio::time::timeout(Duration::from_secs(10), durable.wait())
+                .await
+                .expect("waits for a later WAL")
+                .unwrap();
+        }
+        assert!(!later.is_finished());
+        gate.release();
+        later.await.unwrap().unwrap();
+        db.close().await.unwrap();
     }
 
     async fn wait_for_manifest_condition(

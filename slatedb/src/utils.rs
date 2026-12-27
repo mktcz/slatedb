@@ -90,6 +90,12 @@ impl<T: Clone> WatchableOnceCellReader<T> {
         self.rx.borrow().clone()
     }
 
+    /// Like [`Self::await_value`], or `None` once the cell is dropped without a value.
+    pub(crate) async fn await_value_or_drop(&mut self) -> Option<T> {
+        let value = self.rx.wait_for(|v| v.is_some()).await;
+        value.ok().and_then(|value| value.clone())
+    }
+
     pub(crate) async fn await_value(&mut self) -> T {
         self.rx
             .wait_for(|v| v.is_some())

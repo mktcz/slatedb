@@ -4,6 +4,7 @@ use crate::error::SlateDBError;
 use crate::manifest::{Manifest, ManifestCore};
 use crate::mem_table::{ImmutableMemtable, KVTable, WritableKVTable};
 use crate::reader::DbStateReader;
+use crate::utils::WatchableOnceCellReader;
 use bytes::Bytes;
 use rand::RngExt;
 use serde::Serialize;
@@ -815,6 +816,11 @@ impl SortedRun {
 pub(crate) struct DbState {
     memtable: WritableKVTable,
     state: Arc<COWDbState>,
+    /// Tells when the memtable frozen last is durable in L0. That memtable leaves
+    /// `state` earlier, before the manifest is written.
+    last_frozen: Option<WatchableOnceCellReader<Result<(), SlateDBError>>>,
+    /// Set once nothing writes memtables to L0 anymore.
+    flush_error: Option<SlateDBError>,
 }
 
 // represents the state that is mutated by creating a new copy with the mutations
@@ -887,6 +893,8 @@ impl DbState {
                 imm_memtable: VecDeque::new(),
                 manifest,
             }),
+            last_frozen: None,
+            flush_error: None,
         }
     }
 
@@ -907,6 +915,10 @@ impl DbState {
 
     pub(crate) fn freeze_memtable(&mut self, replay_after_wal_id: u64) {
         let old_memtable = std::mem::replace(&mut self.memtable, WritableKVTable::new());
+        self.last_frozen = Some(old_memtable.table().durable_watcher());
+        if let Some(error) = &self.flush_error {
+            old_memtable.table().notify_durable(Err(error.clone()));
+        }
         self.modify(|modifier| {
             modifier
                 .state
@@ -916,6 +928,18 @@ impl DbState {
                     replay_after_wal_id,
                 )))
         });
+    }
+
+    /// Fails whoever waits until a memtable is durable, now or later.
+    pub(crate) fn stop_flushes(&mut self, error: SlateDBError) {
+        for memtable in &self.state.imm_memtable {
+            memtable.table().notify_durable(Err(error.clone()));
+        }
+        self.flush_error = Some(error);
+    }
+
+    pub(crate) fn last_frozen(&self) -> Option<WatchableOnceCellReader<Result<(), SlateDBError>>> {
+        self.last_frozen.clone()
     }
 
     pub(crate) fn set_next_wal_id(&mut self, next_wal_id: u64) {

@@ -51,7 +51,13 @@ use tokio::sync::oneshot;
 pub(crate) const WRITE_BATCH_TASK_NAME: &str = "writer";
 
 pub(crate) type WriteBatchResult = Result<WriteHandle, SlateDBError>;
-pub(crate) type BatchWriterFlushResult = (FlushResultFuture, CheckpointCursor);
+/// The WAL flush, what it covers, and the memtable frozen last, to wait until that is
+/// durable in L0.
+pub(crate) type BatchWriterFlushResult = (
+    FlushResultFuture,
+    CheckpointCursor,
+    Option<WatchableOnceCellReader<Result<(), SlateDBError>>>,
+);
 
 /// A message processed by the batch writer event loop.
 #[allow(clippy::large_enum_variant)]
@@ -374,7 +380,8 @@ impl DbInner {
             let mut guard = self.state.write();
             self.freeze_current_memtable_with_state_guard(&mut guard, replay_after_wal_id);
         }
-        Ok((flush_rx, cursor))
+        let last_frozen = self.state.read().last_frozen();
+        Ok((flush_rx, cursor, last_frozen))
     }
 
     // TODO: this is only pub(crate) because currently the replay logic resides in db_common. We
@@ -399,7 +406,7 @@ impl DbInner {
         &self,
         freeze_memtable: bool,
     ) -> Result<(), SlateDBError> {
-        let (flush_result, _) = self.begin_batch_writer_flush(freeze_memtable).await?;
+        let (flush_result, ..) = self.begin_batch_writer_flush(freeze_memtable).await?;
         Ok(flush_result.await?)
     }
 

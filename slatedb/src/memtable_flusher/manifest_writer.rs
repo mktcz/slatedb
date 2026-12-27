@@ -316,6 +316,7 @@ impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
         self.fail_pending_flushes(&error);
         self.fail_pending_checkpoints(&error);
         self.fail_pending_manifest_refreshes(&error);
+        self.db.state.write().stop_flushes(error);
         close_result
     }
 }
